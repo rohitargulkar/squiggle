@@ -3,6 +3,7 @@ use crate::actions::{self, Outcome, Volume, glyph};
 use crate::core::*;
 use crate::listener::Listener;
 use crate::overlay::{Message, Overlay, Tone};
+#[cfg(debug_assertions)]
 use crate::rehearsal;
 use crate::system::{self, Note, Saved};
 use crate::touchpad::DeviceId;

@@ -1190,7 +1190,7 @@ pub fn bitmap(width: usize, height: usize, pixels: impl Iterator<Item = [u8; 3]>
 
 
 /// Drives the window without showing it. Nothing here reaches the running Squiggle, the real settings or start-up.
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
     use crate::rehearsal;
