@@ -3,7 +3,7 @@ use crate::actions::{self, Outcome, Volume, glyph};
 use crate::core::*;
 use crate::listener::Listener;
 use crate::overlay::{Message, Overlay, Tone};
-use crate::system::{self, Note};
+use crate::system::{self, Note, Saved};
 use crate::touchpad::DeviceId;
 use std::cell::RefCell;
 use std::thread::JoinHandle;
@@ -105,7 +105,12 @@ unsafe fn start() -> windows::core::Result<()> {
         let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let screen = CreateWindowExW(style, w!("SquiggleOverlay"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None)?;
 
-        let (configuration, first_run) = system::load();
+        let (configuration, first_run) = match system::read() {
+            Saved::Settings(saved) => (saved, false),
+            Saved::Nothing => (system::starter(), true),
+            // Good enough to start with. These are never saved over what is there.
+            Saved::Busy | Saved::Unreadable => (system::starter(), false),
+        };
         let now = Instant::now();
         let mut app = App {
             window,
@@ -234,8 +239,10 @@ fn menu(window: HWND) {
             SETTINGS => open_settings(),
             PAUSE => {
                 with_app(|app| {
-                    app.configuration.paused = !paused;
-                    let _ = system::save(&app.configuration);
+                    match system::change(|c| c.paused = !paused) {
+                        Ok(changed) => app.configuration = changed,
+                        Err(_) => app.configuration.paused = !paused,
+                    }
                     app.configured();
                 });
             }
@@ -292,8 +299,10 @@ impl App {
     }
 
     fn reload(&mut self) {
-        self.configuration = system::load().0;
-        self.configured();
+        if let Saved::Settings(saved) = system::read() {
+            self.configuration = saved;
+            self.configured();
+        }
     }
 
     fn is_recording(&mut self) -> bool {
@@ -509,12 +518,14 @@ impl App {
                     Progress::Nothing => return,
                     Progress::OnceMore => near.map_or(format!("Draw it once more to link it to {name}"), |n| format!("Not quite “{n}”. Once more links it to {name}")),
                     Progress::Learned(drawings) => {
-                        // Settings may have saved something since.
-                        self.configuration = system::load().0;
-                        self.configuration.gestures.push(Gesture::new("", drawings, action));
-                        let saved = system::save(&self.configuration).is_ok();
-                        self.configured();
-                        if saved { format!("Saved. Draw it to open {name}") } else { "The new shape couldn't be saved".into() }
+                        match system::change(|c| c.gestures.push(Gesture::new("", drawings, action))) {
+                            Ok(changed) => {
+                                self.configuration = changed;
+                                self.configured();
+                                format!("Saved. Draw it to open {name}")
+                            }
+                            Err(_) => "The new shape couldn't be saved".into(),
+                        }
                     }
                 };
                 self.report(Outcome::done(text, glyph::PLUS), Some(&stroke));

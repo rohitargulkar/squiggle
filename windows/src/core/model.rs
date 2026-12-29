@@ -336,6 +336,21 @@ fn yes() -> bool {
 }
 
 impl Configuration {
+    /// These settings, plus what the running Squiggle saved meanwhile: shapes it learned, and whether it is paused.
+    /// `base` is what both started from.
+    pub fn with_changes(mut self, base: &Configuration, theirs: Configuration) -> Configuration {
+        if self.paused == base.paused {
+            self.paused = theirs.paused;
+        }
+        for gesture in theirs.gestures {
+            // One that was there before and is gone from here has been deleted on purpose.
+            if base.gesture(gesture.id).is_none() && self.gesture(gesture.id).is_none() {
+                self.gestures.push(gesture);
+            }
+        }
+        self
+    }
+
     fn active(&self) -> impl Iterator<Item = &Gesture> {
         self.gestures.iter().filter(|g| g.enabled)
     }

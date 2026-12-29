@@ -15,17 +15,39 @@ pub fn modified() -> Option<SystemTime> {
     std::fs::metadata(settings_file()).and_then(|m| m.modified()).ok()
 }
 
-/// The saved settings, or the starter set. The second value is true when nothing had been saved yet.
-pub fn load() -> (Configuration, bool) {
+/// What was found where settings are saved.
+pub enum Saved {
+    Settings(Configuration),
+    /// Nothing has been saved yet.
+    Nothing,
+    /// There is a file, but it can't be opened right now. Whoever asked should keep what they have.
+    Busy,
+    /// The file made no sense. It has been set aside under another name.
+    Unreadable,
+}
+
+pub fn read() -> Saved {
     let file = settings_file();
-    let Ok(text) = std::fs::read_to_string(&file) else { return (starter(), true) };
-    if let Ok(saved) = serde_json::from_str(&text) {
-        return (saved, false);
+    // Virus scanners and backups can hold a file for a moment.
+    let text = (0..10).find_map(|_| match std::fs::read(&file) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            None
+        }
+        result => Some(result),
+    });
+    let bytes = match text {
+        None => return Saved::Busy,
+        Some(Err(_)) => return Saved::Nothing,
+        Some(Ok(bytes)) => bytes,
+    };
+    if let Ok(saved) = serde_json::from_slice(&bytes) {
+        return Saved::Settings(saved);
     }
-    // Keep an unreadable file, so recorded gestures aren't lost when the starter set is saved over it.
+    // Kept, so recorded gestures aren't lost when the starter set is saved in its place.
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let _ = std::fs::rename(&file, file.with_file_name(format!("gestures-unreadable-{stamp}.json")));
-    (starter(), false)
+    Saved::Unreadable
 }
 
 pub fn save(configuration: &Configuration) -> std::io::Result<()> {
@@ -36,7 +58,29 @@ pub fn save(configuration: &Configuration) -> std::io::Result<()> {
     // Written beside the old file first, so a crash can't leave half a file.
     let new = file.with_extension("new");
     std::fs::write(&new, serde_json::to_string(configuration)?)?;
-    std::fs::rename(&new, &file)
+    // The same goes for replacing it.
+    let mut result = std::fs::rename(&new, &file);
+    for _ in 0..10 {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        result = std::fs::rename(&new, &file);
+    }
+    result
+}
+
+/// Changes the saved settings, starting from what is saved now rather than from what this program last saw.
+/// If they can't be read, nothing is saved, so nothing can be lost.
+pub fn change(how: impl FnOnce(&mut Configuration)) -> std::io::Result<Configuration> {
+    let mut configuration = match read() {
+        Saved::Settings(saved) => saved,
+        Saved::Nothing | Saved::Unreadable => starter(),
+        Saved::Busy => return Err(std::io::Error::new(std::io::ErrorKind::ResourceBusy, "another program is using the settings file")),
+    };
+    how(&mut configuration);
+    save(&configuration)?;
+    Ok(configuration)
 }
 
 pub fn spotify() -> String {
@@ -55,7 +99,7 @@ fn in_browsers(keys: KeyCombo, title: &str) -> PlaceAction {
     PlaceAction { place: Place::Browsers, action: Action::Keystroke(keys), title: Some(title.into()) }
 }
 
-fn starter() -> Configuration {
+pub fn starter() -> Configuration {
     let shape = |name, stroke, action, place: Option<PlaceAction>| {
         let mut gesture = Gesture::new(name, shapes::variants(stroke), action);
         gesture.either_direction = true;

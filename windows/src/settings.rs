@@ -3,7 +3,7 @@ use crate::actions::{self, MODIFIERS, glyph, is_down};
 use crate::core::*;
 use crate::listener::Listener;
 use crate::overlay::smoothed;
-use crate::system::{self, Note};
+use crate::system::{self, Note, Saved};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke as Line, Ui, pos2, vec2};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -275,6 +275,8 @@ fn row(ui: &mut Ui, name: &str, detail: &str, control: impl FnOnce(&mut Ui)) {
 
 struct Settings {
     configuration: Configuration,
+    /// The settings as last read or saved. None until they could be read, and until then nothing is saved.
+    base: Option<Configuration>,
     saved_at: Option<SystemTime>,
     changed_at: Option<Instant>,
     checked_at: Instant,
@@ -306,7 +308,12 @@ fn blank() -> (String, Action) {
 impl Settings {
     fn new(ctx: &egui::Context) -> Settings {
         dress(ctx);
-        let (configuration, _) = system::load();
+        let saved_at = system::modified();
+        let (configuration, base) = match system::read() {
+            Saved::Settings(saved) => (saved.clone(), Some(saved)),
+            Saved::Nothing | Saved::Unreadable => (system::starter(), Some(system::starter())),
+            Saved::Busy => (system::starter(), None),
+        };
         let (send, news) = channel();
         let ears = Arc::new(Mutex::new(Ears { hotkey: configuration.hotkey, edge: configuration.edge }));
         listen(send.clone(), ears.clone(), ctx.clone());
@@ -319,7 +326,7 @@ impl Settings {
         let pad_size = crate::touchpad::Touchpads::sizes().first().copied().unwrap_or(p(120.0, 80.0));
         #[allow(unused_mut)]
         let mut settings = Settings {
-            configuration, saved_at: system::modified(), changed_at: None, checked_at: Instant::now(), page, news, send, ears, pad_size,
+            configuration, base, saved_at, changed_at: None, checked_at: Instant::now(), page, news, send, ears, pad_size,
             live: vec![], attempt: None, recording: None, recorded: None, draft: blank(), capturing: None, deleting: None,
             apps: vec![], search: String::new(), at_sign_in: system::starts_at_sign_in(), problem: None,
             #[cfg(debug_assertions)]
@@ -348,9 +355,12 @@ impl Settings {
             self.checked_at = Instant::now();
             // The running Squiggle saves too, when it learns a shape or is paused.
             let now = system::modified();
-            if self.changed_at.is_none() && now != self.saved_at {
+            let news = self.changed_at.is_none() && (now != self.saved_at || self.base.is_none());
+            if let (true, Saved::Settings(saved)) = (news, if news { system::read() } else { Saved::Nothing }) {
                 self.saved_at = now;
-                self.configuration = system::load().0;
+                self.configuration = saved.clone();
+                self.base = Some(saved);
+                self.problem = None;
                 self.share();
                 if let Page::Gesture(id) = self.page {
                     if self.configuration.gesture(id).is_none() {
@@ -373,9 +383,32 @@ impl Settings {
     }
 
     fn save(&mut self) {
-        self.changed_at = None;
-        self.problem = system::save(&self.configuration).err().map(|e| format!("Couldn't save: {e}"));
+        let busy = "Another program is using the settings file. Your change will be saved as soon as it lets go.";
+        let Some(base) = &self.base else {
+            self.changed_at = None;
+            self.problem = Some("Your settings can't be read right now, so this change wasn't kept. Try again in a moment.".into());
+            return;
+        };
+        if system::modified() != self.saved_at {
+            match system::read() {
+                Saved::Settings(theirs) => self.configuration = self.configuration.clone().with_changes(base, theirs),
+                Saved::Busy => {
+                    self.changed_at = Some(Instant::now());
+                    self.problem = Some(busy.into());
+                    return;
+                }
+                Saved::Nothing | Saved::Unreadable => {}
+            }
+        }
+        if let Err(error) = system::save(&self.configuration) {
+            // Tried again in a moment.
+            self.changed_at = Some(Instant::now());
+            self.problem = Some(if error.kind() == std::io::ErrorKind::PermissionDenied { busy.into() } else { format!("Couldn't save: {error}") });
+            return;
+        }
+        (self.changed_at, self.problem) = (None, None);
         self.saved_at = system::modified();
+        self.base = Some(self.configuration.clone());
         self.share();
         system::tell(Note::Reload);
     }

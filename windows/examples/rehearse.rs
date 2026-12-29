@@ -222,7 +222,7 @@ fn main() {
     }
     alt(false);
     wait(900);
-    let learned = system::load().0;
+    let system::Saved::Settings(learned) = system::read() else { panic!("no settings") };
     let last = learned.gestures.last().map(|g| (g.examples.len(), g.action.summary()));
     stage.check("a new shape drawn three times is saved", learned.gestures.len() == 6 && last == Some((3, "Open Google Chrome".into())), last.clone());
 
