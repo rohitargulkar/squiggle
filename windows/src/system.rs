@@ -207,8 +207,10 @@ pub fn installed_apps() -> Vec<(String, String)> {
         }
         found
     };
+    // Several names can lead to one program. The shortest is usually the plain one.
+    apps.sort_by_key(|a| (a.1.to_lowercase(), a.0.len()));
+    apps.dedup_by_key(|a| a.1.to_lowercase());
     apps.sort_by_key(|a| a.0.to_lowercase());
-    apps.dedup_by(|a, b| a.1.eq_ignore_ascii_case(&b.1));
     apps
 }
 
@@ -230,6 +232,12 @@ unsafe fn program_behind(shortcut: &std::path::Path) -> Option<String> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(shortcut), STGM_READ).ok()?;
+        // Websites installed as apps, for one, all share a program and differ in what they tell it. Only the
+        // program is remembered, so those would open the wrong thing.
+        let mut arguments = [0u16; 1024];
+        if link.GetArguments(&mut arguments).is_ok() && arguments[0] != 0 {
+            return None;
+        }
         let mut path = [0u16; 1024];
         link.GetPath(&mut path, std::ptr::null_mut(), 0).ok()?;
         let length = path.iter().position(|c| *c == 0)?;

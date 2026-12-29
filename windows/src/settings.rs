@@ -299,6 +299,7 @@ struct Settings {
     capturing: Option<Target>,
     /// Whether every key has been up since then. Until it has, the key that pressed the button is still down.
     capture_ready: bool,
+    captured_at: Option<Instant>,
     deleting: Option<u64>,
     apps: Vec<(String, String)>,
     search: String,
@@ -340,7 +341,7 @@ impl Settings {
         #[allow(unused_mut)]
         let mut settings = Settings {
             configuration, base, saved_at, changed_at: None, checked_at: Instant::now(), page, news, send, ears, pad_size,
-            live: vec![], attempt: None, recording: None, recorded: None, draft: blank(), capturing: None, capture_ready: false, deleting: None,
+            live: vec![], attempt: None, recording: None, recorded: None, draft: blank(), capturing: None, capture_ready: false, captured_at: None, deleting: None,
             apps: vec![], search: String::new(), at_sign_in: system::starts_at_sign_in(), problem: None,
             #[cfg(debug_assertions)]
             shot: (0, std::env::var("SQUIGGLE_SHOT").ok()),
@@ -680,6 +681,11 @@ impl Settings {
     }
 
     fn capture_keys(&mut self, ctx: &egui::Context) {
+        // Alt+F4 is an answer here, not a way to close the window. The close button still works.
+        let answering = self.capturing.is_some() || self.captured_at.is_some_and(|at| at.elapsed() < Duration::from_millis(500));
+        if answering && is_down(0x73) && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         let Some(target) = self.capturing else { return };
         if !ctx.input(|i| i.focused) {
             self.capturing = None;
@@ -696,6 +702,7 @@ impl Settings {
             return;
         }
         self.capturing = None;
+        self.captured_at = Some(Instant::now());
         let combo = KeyCombo { key, ctrl: is_down(0x11), alt: is_down(0x12), shift: is_down(0x10), win: is_down(0x5B) || is_down(0x5C) };
         if key == 0x1B && combo.label() == "Esc" {
             return;
@@ -1401,6 +1408,34 @@ mod tests {
         held(&[]);
         s.settle();
         assert!(s.shows("Ctrl+Shift+K") && s.window.state().capturing.is_none(), "Esc keeps what was there");
+    }
+
+    #[test]
+    fn alt_f4_can_be_recorded_without_closing_the_window() {
+        let mut s = stage();
+        let held = |keys: &[u16]| rehearsal::on().unwrap().hold(keys);
+        s.pick("Open an app", "Press keys");
+        s.click("Record keys…");
+        // Asks to close, as Windows does for Alt+F4 or the close button, and says whether that was refused.
+        let refused = |s: &mut Stage| {
+            let input = s.window.input_mut();
+            let id = input.viewport_id;
+            input.viewports.get_mut(&id).unwrap().events.push(egui::ViewportEvent::Close);
+            s.window.step();
+            let refused = s.window.output().viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::CancelClose));
+            s.window.input_mut().viewports.get_mut(&id).unwrap().events.clear();
+            refused
+        };
+        assert!(!refused(&mut s), "the close button always works");
+        held(&[0xA4, 0x73]);
+        assert!(refused(&mut s), "Alt+F4 is the answer");
+        assert!(refused(&mut s), "also when the window hears of it a moment later");
+        held(&[]);
+        assert_eq!(s.saved().gestures[0].action, Action::Keystroke(KeyCombo { key: 0x73, alt: true, ..Default::default() }));
+        std::thread::sleep(Duration::from_millis(550));
+        held(&[0xA4, 0x73]);
+        assert!(!refused(&mut s), "afterwards Alt+F4 closes the window as usual");
+        held(&[]);
     }
 
     #[test]
