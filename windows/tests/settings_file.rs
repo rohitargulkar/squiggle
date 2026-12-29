@@ -8,8 +8,7 @@ use std::time::Duration;
 /// Settings live wherever SQUIGGLE_DATA says, which is one place for the whole program, so this is a single test.
 #[test]
 fn nothing_saved_is_ever_lost() {
-    let folder = std::env::temp_dir().join(format!("squiggle-test-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = squiggle::rehearsal::empty_folder("settings-file");
     unsafe { std::env::set_var("SQUIGGLE_DATA", &folder) };
     let file: PathBuf = system::settings_file();
     assert!(file.starts_with(&folder), "tests must stay away from the real settings");
@@ -57,8 +56,6 @@ fn nothing_saved_is_ever_lost() {
     let aside = std::fs::read_dir(&folder).unwrap().flatten().find(|f| f.file_name().to_string_lossy().starts_with("gestures-unreadable-"));
     assert_eq!(std::fs::read_to_string(aside.expect("the broken file is kept").path()).unwrap(), "{ half a fi");
     assert!(!file.exists());
-
-    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]

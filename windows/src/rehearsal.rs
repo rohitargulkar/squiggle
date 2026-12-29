@@ -38,6 +38,20 @@ pub fn on() -> Option<&'static Rehearsal> {
     .as_ref()
 }
 
+/// An empty folder for a test, inside the project's build folder.
+pub fn empty_folder(name: &str) -> std::path::PathBuf {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("test-data").join(name);
+    // A browser can hold on to its files for a moment after it is gone.
+    for _ in 0..50 {
+        match std::fs::remove_dir_all(&folder) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(std::time::Duration::from_millis(100)),
+            _ => break,
+        }
+    }
+    std::fs::create_dir_all(&folder).expect("a folder for the test");
+    folder
+}
+
 impl Rehearsal {
     pub fn hold(&self, keys: &[u16]) {
         *self.held.lock().unwrap() = keys.to_vec();

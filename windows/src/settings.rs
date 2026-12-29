@@ -1206,12 +1206,14 @@ mod tests {
     fn stage<'a>() -> Stage<'a> {
         static TURN: Mutex<()> = Mutex::new(());
         let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-        let folder = std::env::temp_dir().join(format!("squiggle-settings-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        unsafe {
-            std::env::set_var("SQUIGGLE_DATA", &folder);
-            std::env::set_var("SQUIGGLE_REHEARSAL", folder.join("log.txt"));
-        }
+        static FOLDER: std::sync::Once = std::sync::Once::new();
+        FOLDER.call_once(|| {
+            let folder = rehearsal::empty_folder("settings");
+            unsafe {
+                std::env::set_var("SQUIGGLE_DATA", &folder);
+                std::env::set_var("SQUIGGLE_REHEARSAL", folder.join("log.txt"));
+            }
+        });
         rehearsal::on().expect("tests must not reach the real PC").hold(&[]);
         let mut settings = system::starter();
         for gesture in &mut settings.gestures {

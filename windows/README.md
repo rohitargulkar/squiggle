@@ -30,7 +30,9 @@ cargo test
 cargo run --example probe
 ```
 
-`probe` shows whether the touchpad can be read. `cargo run --example rehearse <empty folder>` runs the whole app with made-up fingers and stand-in apps. It takes over the keyboard for about 25 seconds.
+`cargo test` can run while you use the PC. It checks the shapes, reads made-up reports in your own touchpad's format, drives the Settings window without showing it, and runs the whole app on a desktop nobody sees. There, key presses, pointer moves, volume and launches are written down instead of happening.
+
+`probe` shows whether real fingers arrive. To rehearse with real key presses and stand-in apps, run `cargo build --bins --examples` and then `cargo run --example rehearse <empty folder>`. That one takes over the keyboard for about 25 seconds.
 
 ## How it works
 
@@ -41,9 +43,10 @@ cargo run --example probe
 - `src/actions.rs`: opens apps and pages, presses keys, changes volume and controls music.
 - `src/overlay.rs`: the mini touchpad.
 - `src/settings.rs`: the Settings window, which runs as its own program so Squiggle stays small.
+- `src/rehearsal.rs`: what lets tests run the app without touching the PC. It does nothing in the finished app.
 
 ## Good to know
 
 - Squiggle is told when any key is pressed. It only uses that to notice that Alt is being used for a shortcut, and never keeps which key it was.
 - It can't press keys in programs that run as administrator.
-- It doesn't read page addresses from windows that say InPrivate, Incognito or Private Browsing.
+- It doesn't read page addresses from private windows. That is tested with Chrome's Incognito and Edge's InPrivate. In Firefox it goes by the window title, which says "Private Browsing" only when Firefox is in English.

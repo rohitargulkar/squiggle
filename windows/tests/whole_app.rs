@@ -126,8 +126,7 @@ fn place(s: Stroke) -> Stroke {
 
 #[test]
 fn the_whole_app_works() {
-    let folder = std::env::temp_dir().join(format!("squiggle-app-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = rehearsal::empty_folder("whole-app");
     let squiggle = env!("CARGO_BIN_EXE_squiggle");
     let stand_in = PathBuf::from(squiggle).parent().unwrap().join("examples").join("stand_in.exe");
     for name in ["chrome.exe", "Spotify.exe", "Other.exe"] {
@@ -336,5 +335,4 @@ fn the_whole_app_works() {
         running[1..].iter().for_each(|p| { WaitForSingleObject(*p, 3000); });
     }
     assert_eq!(code, 0, "and without a crash");
-    let _ = std::fs::remove_dir_all(&folder);
 }

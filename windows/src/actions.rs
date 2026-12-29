@@ -446,9 +446,18 @@ unsafe fn read_address(window: HWND) -> windows::core::Result<Option<String>> {
     unsafe {
         let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
         let element = automation.ElementFromHandle(window)?;
-        let names = format!("{} {}", title_of(window), String::from_utf16_lossy(&element.CurrentName()?));
-        if ["InPrivate", "Incognito", "Private Browsing"].iter().any(|private| names.contains(private)) {
+        let text = |name: windows::core::Result<BSTR>| name.map(|n| String::from_utf16_lossy(&n)).unwrap_or_default();
+        if ["InPrivate", "Incognito", "Private Browsing"].iter().any(|private| title_of(window).contains(private)) {
             return Ok(None);
+        }
+        // Chrome doesn't say "Incognito" in its title, only in the name of the part that holds everything, which ends
+        // in "(Incognito)" or that word in another language. Without that part there is no telling, so nothing is read.
+        if text(element.CurrentClassName()).starts_with("Chrome_WidgetWin") {
+            let class = automation.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from(BSTR::from("BrowserRootView")))?;
+            let whole = element.FindFirst(TreeScope_Descendants, &class).map(|part| text(part.CurrentName())).unwrap_or_default();
+            if whole.is_empty() || whole.trim_end().ends_with(')') {
+                return Ok(None);
+            }
         }
         // The address box is the only text field that says Ctrl+L goes to it. Firefox gives it an ID instead.
         let edit = automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_EditControlTypeId.0))?;
