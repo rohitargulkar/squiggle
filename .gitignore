@@ -1,0 +1,21 @@
+# Built files
+target/
+build/
+.build/
+.DS_Store
+
+# Saved gestures can hold text typed for you, such as an email address
+gestures*.json
+
+# Keys and passwords never belong here
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+credentials*.json
+secrets.*
+
+# Logs
+*.log
