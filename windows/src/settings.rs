@@ -4,6 +4,7 @@ use crate::core::*;
 use crate::listener::Listener;
 use crate::overlay::smoothed;
 use crate::system::{self, Note, Saved};
+use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke as Line, Ui, pos2, vec2};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -172,6 +173,8 @@ fn dress(ctx: &egui::Context) {
         style.spacing.interact_size.y = 30.0;
         style.spacing.combo_width = 190.0;
         style.spacing.slider_width = 170.0;
+        // Tall enough for every action without scrolling.
+        style.spacing.combo_height = 460.0;
         for w in [&mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered, &mut style.visuals.widgets.active, &mut style.visuals.widgets.open] {
             w.corner_radius = CornerRadius::same(5);
             w.expansion = 0.0;
@@ -251,8 +254,9 @@ fn card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// A line in a card: what it is on the left, and its control on the right.
-fn row(ui: &mut Ui, name: &str, detail: &str, control: impl FnOnce(&mut Ui)) {
+/// A line in a card: what it is on the left, and its control on the right, which gets the ID of the words
+/// so that screen readers can say what it is for.
+fn row(ui: &mut Ui, name: &str, detail: &str, control: impl FnOnce(&mut Ui, egui::Id)) {
     let faint = colours(ui).faint;
     let width = ui.available_width();
     let room = (width * 0.52).max(width - 340.0);
@@ -260,15 +264,16 @@ fn row(ui: &mut Ui, name: &str, detail: &str, control: impl FnOnce(&mut Ui)) {
     let height = lines(ui, name, 14.0) + if detail.is_empty() { 0.0 } else { lines(ui, detail, 12.0) + 1.0 };
     let (area, _) = ui.allocate_exact_size(vec2(width, (height + 8.0).max(38.0)), Sense::hover());
     let words = Rect::from_min_size(pos2(area.left(), area.center().y - height / 2.0), vec2(room, height));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(words).layout(Layout::top_down(Align::Min)), |ui| {
+    let label = ui.scope_builder(egui::UiBuilder::new().max_rect(words).layout(Layout::top_down(Align::Min)), |ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(name);
+        let label = ui.label(name).id;
         if !detail.is_empty() {
             ui.add(egui::Label::new(RichText::new(detail).small().color(faint)).wrap());
         }
-    });
+        label
+    }).inner;
     let right = Rect::from_min_max(pos2(area.left() + room, area.top()), area.max);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)), control);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)), |ui| control(ui, label));
 }
 
 // ---- The window
@@ -292,6 +297,8 @@ struct Settings {
     recorded: Option<Stroke>,
     draft: (String, Action),
     capturing: Option<Target>,
+    /// Whether every key has been up since then. Until it has, the key that pressed the button is still down.
+    capture_ready: bool,
     deleting: Option<u64>,
     apps: Vec<(String, String)>,
     search: String,
@@ -307,6 +314,18 @@ fn blank() -> (String, Action) {
 
 impl Settings {
     fn new(ctx: &egui::Context) -> Settings {
+        let settings = Settings::without_ears(ctx);
+        listen(settings.send.clone(), settings.ears.clone(), ctx.clone());
+        let (apps, again) = (settings.send.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = apps.send(News::Apps(system::installed_apps()));
+            again.request_repaint();
+        });
+        settings
+    }
+
+    /// The window without the touchpad and the list of apps, which tests bring themselves.
+    fn without_ears(ctx: &egui::Context) -> Settings {
         dress(ctx);
         let saved_at = system::modified();
         let (configuration, base) = match system::read() {
@@ -316,18 +335,12 @@ impl Settings {
         };
         let (send, news) = channel();
         let ears = Arc::new(Mutex::new(Ears { hotkey: configuration.hotkey, edge: configuration.edge }));
-        listen(send.clone(), ears.clone(), ctx.clone());
-        let (apps, again) = (send.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let _ = apps.send(News::Apps(system::installed_apps()));
-            again.request_repaint();
-        });
         let page = configuration.gestures.first().map_or(Page::Options, |g| Page::Gesture(g.id));
         let pad_size = crate::touchpad::Touchpads::sizes().first().copied().unwrap_or(p(120.0, 80.0));
         #[allow(unused_mut)]
         let mut settings = Settings {
             configuration, base, saved_at, changed_at: None, checked_at: Instant::now(), page, news, send, ears, pad_size,
-            live: vec![], attempt: None, recording: None, recorded: None, draft: blank(), capturing: None, deleting: None,
+            live: vec![], attempt: None, recording: None, recorded: None, draft: blank(), capturing: None, capture_ready: false, deleting: None,
             apps: vec![], search: String::new(), at_sign_in: system::starts_at_sign_in(), problem: None,
             #[cfg(debug_assertions)]
             shot: (0, std::env::var("SQUIGGLE_SHOT").ok()),
@@ -560,7 +573,7 @@ impl Settings {
             Action::PlayPause, Action::NextTrack, Action::PreviousTrack, Action::VolumeUp, Action::VolumeDown, Action::Mute, Action::Nothing,
         ];
         let same = |a: &Action, b: &Action| std::mem::discriminant(a) == std::mem::discriminant(b);
-        row(ui, "Action", "", |ui| {
+        row(ui, "Action", "", |ui, label| {
             // Keys and text would land in this window instead of the one they are meant for.
             if !place && !action.presses_keys() && action != Action::Nothing && ui.add_enabled(action.is_complete(), egui::Button::new("Try it")).clicked() {
                 let action = action.clone();
@@ -576,34 +589,35 @@ impl Settings {
                         action = kind.clone();
                     }
                 }
-            });
+            }).response.labelled_by(label);
         });
         match &mut action {
             Action::OpenApp { name, path } => {
                 let missing = !path.is_empty() && !std::path::Path::new(path).exists();
-                row(ui, "App", if missing { "This app isn't installed here any more." } else { "" }, |ui| {
+                row(ui, "App", if missing { "This app isn't installed here any more." } else { "" }, |ui, _| {
                     self.app_menu(ui, target, "Choose…");
                     ui.label(name.as_str());
                 });
             }
             Action::OpenUrl(url) => {
                 let wrong = !url.is_empty() && web_address(url).is_none();
-                row(ui, "Address", if wrong { "That isn't a web address." } else { "" }, |ui| {
-                    ui.add(egui::TextEdit::singleline(url).hint_text("example.com").desired_width(260.0));
+                row(ui, "Address", if wrong { "That isn't a web address." } else { "" }, |ui, label| {
+                    ui.add(egui::TextEdit::singleline(url).hint_text("example.com").desired_width(260.0)).labelled_by(label);
                 });
             }
             Action::TypeText(text) => {
                 let detail = format!("Typed where your cursor is once you let go of {}. It's saved unencrypted, so don't use it for passwords.", self.configuration.hotkey.name());
-                row(ui, "Text", &detail, |ui| {
-                    ui.add(egui::TextEdit::singleline(text).hint_text("Your email or a link").desired_width(240.0));
+                row(ui, "Text", &detail, |ui, label| {
+                    ui.add(egui::TextEdit::singleline(text).hint_text("Your email or a link").desired_width(240.0)).labelled_by(label);
                 });
             }
             Action::Keystroke(keys) => {
                 let listening = self.capturing == Some(target);
-                row(ui, "Keys", if listening { "Press Esc to cancel." } else { "" }, |ui| {
+                row(ui, "Keys", if listening { "Press Esc to cancel." } else { "" }, |ui, _| {
                     let label = if listening { "Press the keys…".into() } else if keys.key == 0 { "Record keys…".into() } else { keys.label() };
                     if ui.add(egui::Button::new(label).min_size(vec2(130.0, 30.0))).clicked() {
                         self.capturing = (!listening).then_some(target);
+                        self.capture_ready = false;
                     }
                 });
             }
@@ -631,9 +645,12 @@ impl Settings {
 
     fn app_menu(&mut self, ui: &mut Ui, target: Target, label: &str) {
         let mut chosen = None;
-        ui.menu_button(label, |ui| {
+        // A click inside has to leave the list open, or the search box couldn't be used.
+        let stays = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        MenuButton::new(label).config(stays).ui(ui, |ui| {
             ui.set_width(270.0);
-            let field = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width(f32::INFINITY));
+            let name = ui.label(RichText::new("Search").small()).id;
+            let field = ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(f32::INFINITY)).labelled_by(name);
             if ui.memory(|m| m.focused().is_none()) {
                 field.request_focus();
             }
@@ -642,6 +659,7 @@ impl Settings {
                 for (name, path) in self.apps.iter().filter(|a| a.0.to_lowercase().contains(&wanted)) {
                     if ui.add(egui::Button::selectable(false, name).min_size(vec2(ui.available_width(), 28.0))).clicked() {
                         chosen = Some((name.clone(), path.clone()));
+                        ui.close();
                     }
                 }
             });
@@ -658,7 +676,6 @@ impl Settings {
         if let Some((name, path)) = chosen {
             self.search.clear();
             self.choose(target, name, path);
-            ui.close();
         }
     }
 
@@ -670,7 +687,14 @@ impl Settings {
         }
         // The keys belong to the recording, not to whatever has focus.
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))));
-        let Some(key) = (0x08..0xFF_u16).filter(|k| !matches!(k, 0x10..=0x12 | 0x5B | 0x5C) && !MODIFIERS.contains(k)).find(|k| is_down(*k)) else { return };
+        // Leaves out the modifiers, and the key Squiggle presses to keep menus closed.
+        let Some(key) = (0x08..0xFF_u16).filter(|k| !matches!(k, 0x10..=0x12) && *k != actions::UNUSED_KEY && !MODIFIERS.contains(k)).find(|k| is_down(*k)) else {
+            self.capture_ready = true;
+            return;
+        };
+        if !self.capture_ready {
+            return;
+        }
         self.capturing = None;
         let combo = KeyCombo { key, ctrl: is_down(0x11), alt: is_down(0x12), shift: is_down(0x10), win: is_down(0x5B) || is_down(0x5C) };
         if key == 0x1B && combo.label() == "Esc" {
@@ -798,10 +822,10 @@ impl Settings {
         }
         ui.add_space(4.0);
         card(ui, |ui| {
-            row(ui, "Name", "", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut gesture.name).hint_text(gesture.action.summary()).desired_width(220.0));
+            row(ui, "Name", "", |ui, label| {
+                ui.add(egui::TextEdit::singleline(&mut gesture.name).hint_text(gesture.action.summary()).desired_width(220.0)).labelled_by(label);
             });
-            row(ui, "Turned on", "", |ui| {
+            row(ui, "Turned on", "", |ui, _| {
                 switch(ui, &mut gesture.enabled, "Turned on");
             });
         });
@@ -810,7 +834,7 @@ impl Settings {
         }
         card(ui, |ui| self.action_editor(ui, Target::Gesture(id)));
         card(ui, |ui| {
-            row(ui, "In certain apps", "Make this drawing do something else while an app is in front.", |ui| {
+            row(ui, "In certain apps", "Make this drawing do something else while an app is in front.", |ui, _| {
                 self.app_menu(ui, Target::NewPlace(id), "Add an app…");
                 let has_browsers = self.configuration.gesture(id).is_some_and(|g| g.places.iter().any(|a| a.place == Place::Browsers));
                 if !has_browsers && ui.button("Add browsers").clicked() {
@@ -847,7 +871,7 @@ impl Settings {
                 return;
             }
             let count = gesture.examples.len();
-            row(ui, &if count == 1 { "1 example".to_string() } else { format!("{count} examples") }, "Draw it a few different ways and Squiggle recognises it more easily.", |ui| {
+            row(ui, &if count == 1 { "1 example".to_string() } else { format!("{count} examples") }, "Draw it a few different ways and Squiggle recognises it more easily.", |ui, _| {
                 if ui.add_enabled(!adding, egui::Button::new("Add an example")).clicked() {
                     self.record(Purpose::Example(id));
                 }
@@ -904,8 +928,8 @@ impl Settings {
         });
         card(ui, |ui| {
             let hint = if self.draft.1.is_complete() { self.draft.1.summary() } else { "Optional".into() };
-            row(ui, "Name", "", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.draft.0).hint_text(hint).desired_width(220.0));
+            row(ui, "Name", "", |ui, label| {
+                ui.add(egui::TextEdit::singleline(&mut self.draft.0).hint_text(hint).desired_width(220.0)).labelled_by(label);
             });
             self.action_editor(ui, Target::Draft);
         });
@@ -938,19 +962,19 @@ impl Settings {
         };
         self.line(ui, None, colours(ui).faint, &hint);
         card(ui, |ui| {
-            row(ui, "Change the volume from the edge", "", |ui| {
+            row(ui, "Change the volume from the edge", "", |ui, _| {
                 switch(ui, &mut edge.enabled, "Change the volume from the edge");
             });
             ui.add_enabled_ui(edge.enabled, |ui| {
-                row(ui, &format!("Only while holding {key}"), "Keeps the volume still when you move the pointer near the edge.", |ui| {
+                row(ui, &format!("Only while holding {key}"), "Keeps the volume still when you move the pointer near the edge.", |ui, _| {
                     switch(ui, &mut edge.needs_hotkey, "Only while holding the key");
                 });
-                row(ui, "Strip width", "", |ui| {
-                    ui.add(egui::Slider::new(&mut edge.width, 2.0..=15.0).step_by(1.0).fixed_decimals(0).suffix(" mm"));
+                row(ui, "Strip width", "", |ui, label| {
+                    ui.add(egui::Slider::new(&mut edge.width, 2.0..=15.0).step_by(1.0).fixed_decimals(0).suffix(" mm")).labelled_by(label);
                 });
                 let mut percent = edge.sensitivity * 100.0;
-                row(ui, "Sensitivity", "How much a slide from bottom to top changes the volume.", |ui| {
-                    ui.add(egui::Slider::new(&mut percent, 25.0..=200.0).step_by(5.0).fixed_decimals(0).suffix("%"));
+                row(ui, "Sensitivity", "How much a slide from bottom to top changes the volume.", |ui, label| {
+                    ui.add(egui::Slider::new(&mut percent, 25.0..=200.0).step_by(5.0).fixed_decimals(0).suffix("%")).labelled_by(label);
                 });
                 if (percent - edge.sensitivity * 100.0).abs() > 0.01 {
                     edge.sensitivity = percent / 100.0;
@@ -971,7 +995,7 @@ impl Settings {
         let hint = if on { format!("Hold {key} and keep circling. Clockwise goes forward, the other way goes back.") } else { "Turn this on to move through videos by circling.".into() };
         self.line(ui, None, colours(ui).faint, &hint);
         card(ui, |ui| {
-            row(ui, "Move through videos by circling", "Works in Edge, Chrome, Firefox and Brave, in players that skip with the arrow keys. YouTube moves 5 seconds for each quarter turn.", |ui| {
+            row(ui, "Move through videos by circling", "Works in Edge, Chrome, Firefox and Brave, in players that skip with the arrow keys. YouTube moves 5 seconds for each quarter turn.", |ui, _| {
                 switch(ui, &mut on, "Move through videos by circling");
             });
         });
@@ -984,23 +1008,23 @@ impl Settings {
     fn options_page(&mut self, ui: &mut Ui) {
         let mut new = self.configuration.clone();
         card(ui, |ui| {
-            row(ui, "Hold to draw", "The key you hold while drawing. Either side of the keyboard works.", |ui| {
+            row(ui, "Hold to draw", "The key you hold while drawing. Either side of the keyboard works.", |ui, label| {
                 egui::ComboBox::from_id_salt("hotkey").selected_text(new.hotkey.name()).show_ui(ui, |ui| {
                     for key in Hotkey::ALL {
                         ui.selectable_value(&mut new.hotkey, key, key.name());
                     }
-                });
+                }).response.labelled_by(label);
             });
-            row(ui, "Mini touchpad", "Shows your line and guesses the shape, at the bottom left of the screen, while you hold the key.", |ui| {
+            row(ui, "Mini touchpad", "Shows your line and guesses the shape, at the bottom left of the screen, while you hold the key.", |ui, _| {
                 switch(ui, &mut new.shows_mini_pad, "Mini touchpad");
             });
-            row(ui, "Start when you sign in", "", |ui| {
+            row(ui, "Start when you sign in", "", |ui, _| {
                 if switch(ui, &mut self.at_sign_in, "Start when you sign in").changed() && !system::set_starts_at_sign_in(self.at_sign_in) {
                     self.at_sign_in = system::starts_at_sign_in();
                     self.problem = Some("Windows didn't allow that change.".into());
                 }
             });
-            row(ui, "Pause gestures", "", |ui| {
+            row(ui, "Pause gestures", "", |ui, _| {
                 switch(ui, &mut new.paused, "Pause gestures");
             });
         });
@@ -1157,3 +1181,309 @@ pub fn bitmap(width: usize, height: usize, pixels: impl Iterator<Item = [u8; 3]>
     out
 }
 
+
+/// Drives the window without showing it. Nothing here reaches the running Squiggle, the real settings or start-up.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rehearsal;
+    use egui_kittest::{Harness, kittest::NodeT, kittest::Queryable};
+    use std::sync::MutexGuard;
+
+    struct Stage<'a> {
+        window: Harness<'a, Settings>,
+        /// Tests share one settings file, so they take turns.
+        _turn: MutexGuard<'static, ()>,
+    }
+
+    fn stage<'a>() -> Stage<'a> {
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let folder = std::env::temp_dir().join(format!("squiggle-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        unsafe {
+            std::env::set_var("SQUIGGLE_DATA", &folder);
+            std::env::set_var("SQUIGGLE_REHEARSAL", folder.join("log.txt"));
+        }
+        rehearsal::on().expect("tests must not reach the real PC").hold(&[]);
+        let mut settings = system::starter();
+        for gesture in &mut settings.gestures {
+            gesture.examples.truncate(3);
+        }
+        system::save(&settings).unwrap();
+        let window = Harness::builder().with_size([820.0, 1500.0]).with_max_steps(12).build_eframe(|cc| Settings::without_ears(&cc.egui_ctx));
+        let mut stage = Stage { window, _turn: turn };
+        stage.settle();
+        stage
+    }
+
+    impl Stage<'_> {
+        fn settle(&mut self) {
+            self.window.run_steps(6);
+        }
+        /// Clicks what has this name. A control goes before the words beside it.
+        fn click(&mut self, label: &str) {
+            let mut found: Vec<_> = self.window.query_all_by_label(label).collect();
+            found.sort_by_key(|n| matches!(n.accesskit_node().role(), egui::Role::Label));
+            found.first().unwrap_or_else(|| panic!("nothing called {label}")).click();
+            drop(found);
+            self.settle();
+        }
+        fn shows(&self, text: &str) -> bool {
+            self.window.query_all_by_label_contains(text).next().is_some()
+        }
+        /// A drawing arrives, as it does from the touchpad.
+        fn draw(&mut self, stroke: Stroke) {
+            let placed = stroke.iter().map(|q| p(q.x + 40.0, q.y + 20.0)).collect();
+            self.window.state().send.send(News::Finished(placed)).unwrap();
+            self.settle();
+        }
+        /// Long enough for changes to be saved.
+        fn saved(&mut self) -> Configuration {
+            std::thread::sleep(Duration::from_millis(300));
+            self.settle();
+            let Saved::Settings(saved) = system::read() else { panic!("no settings") };
+            saved
+        }
+        fn type_into(&mut self, name: &str, text: &str) {
+            self.window.get_by_role_and_label(egui::Role::TextInput, name).focus();
+            self.settle();
+            self.window.get_by_role_and_label(egui::Role::TextInput, name).type_text(text);
+            self.settle();
+        }
+        fn recording(&self) -> bool {
+            self.window.state().recording.is_some()
+        }
+        fn shown(&self) -> &Gesture {
+            let state = self.window.state();
+            let Page::Gesture(id) = state.page else { panic!("not on a gesture") };
+            state.configuration.gesture(id).unwrap()
+        }
+        fn pick(&mut self, from: &str, choice: &str) {
+            self.window.get_all_by_role(egui::Role::ComboBox).find(|b| b.value().as_deref() == Some(from)).unwrap_or_else(|| panic!("no list showing {from}")).click();
+            self.settle();
+            self.click(choice);
+        }
+    }
+
+    #[test]
+    fn a_new_gesture_can_be_drawn_and_saved() {
+        let mut s = stage();
+        s.click("New gesture");
+        assert!(s.recording() && s.shows("Hold Alt and draw a shape"));
+        s.draw(vec![p(1.0, 1.0), p(3.0, 2.0)]);
+        assert!(s.recording(), "a tap isn't a drawing");
+        s.draw(shapes::n().iter().map(|q| p(q.x / 4.0, q.y / 4.0)).collect());
+        assert!(!s.recording() && s.shows("Too small to recognise later"));
+        s.click("Draw again");
+        s.draw(shapes::right());
+        assert!(s.shows("This looks a lot like “>”"));
+        s.click("Draw again");
+        s.draw(vec![p(0.0, 0.0), p(45.0, 3.0)]);
+        assert!(s.shows("A straight line can also go off"));
+        s.click("Draw again");
+        s.draw(shapes::n());
+        assert!(!s.shows("looks a lot like") && !s.shows("Too small"));
+
+        s.click("Save");
+        assert_eq!(s.saved().gestures.len(), 6, "it can't be saved before it does something");
+        s.pick("Open an app", "Open a web page");
+        s.type_into("Address", "not an address");
+        assert!(s.shows("That isn't a web address."));
+        s.click("Save");
+        assert_eq!(s.saved().gestures.len(), 6);
+        s.pick("Open a web page", "Mute");
+        s.type_into("Name", "Quiet");
+        s.click("Save");
+        let saved = s.saved();
+        let new = saved.gestures.last().unwrap();
+        assert!(saved.gestures.len() == 7 && new.name == "Quiet" && new.action == Action::Mute && new.examples.len() == 1 && !new.either_direction);
+        assert_eq!(s.shown().id, new.id, "and it is shown");
+    }
+
+    #[test]
+    fn recording_always_ends() {
+        let mut s = stage();
+        s.click("New gesture");
+        s.click("Cancel");
+        assert!(!s.recording());
+        s.click("New gesture");
+        s.click("Volume edge, Slide to change volume");
+        assert!(!s.recording(), "going to another page ends it");
+        s.click("S, Open Spotify");
+        s.click("Add an example");
+        assert!(s.recording() && s.shows("Hold Alt and draw “S” again"));
+        s.click("Cancel");
+        assert!(!s.recording());
+    }
+
+    #[test]
+    fn examples_can_be_added_and_removed() {
+        let mut s = stage();
+        s.click("Add an example");
+        s.draw(shapes::s());
+        assert_eq!(s.saved().gestures[0].examples.len(), 4);
+        s.click("Add an example");
+        s.draw(shapes::up());
+        assert!(s.shows("This looks a lot like “^”"), "a drawing like another gesture waits for a decision");
+        assert_eq!(s.saved().gestures[0].examples.len(), 4);
+        s.click("Cancel");
+        s.click("Add an example");
+        s.draw(shapes::up());
+        s.click("Add anyway");
+        assert_eq!(s.saved().gestures[0].examples.len(), 5);
+        s.click("Remove example 5");
+        assert_eq!(s.saved().gestures[0].examples.len(), 4);
+    }
+
+    #[test]
+    fn practising_says_how_it_went() {
+        let mut s = stage();
+        s.draw(shapes::s());
+        assert!(s.shows("That's “S”, a 100% match."));
+        s.draw(shapes::up());
+        assert!(s.shows("That matched “^” instead."));
+        s.draw(vec![p(8.0, 38.0), p(8.0, 4.0), p(30.0, 4.0)]);
+        assert!(s.shows("No match."));
+    }
+
+    #[test]
+    fn an_app_can_be_found_and_chosen() {
+        let mut s = stage();
+        let apps = ["Calculator", "Notepad", "Paint"].map(|n| (n.to_string(), format!("C:\\Apps\\{n}.exe")));
+        s.window.state().send.send(News::Apps(apps.to_vec())).unwrap();
+        s.settle();
+        s.click("Choose…");
+        assert!(s.shows("Calculator") && s.shows("Paint"));
+        s.window.get_by_role_and_label(egui::Role::TextInput, "Search").click();
+        s.settle();
+        assert!(s.shows("Calculator"), "clicking the search box must not close the list");
+        s.type_into("Search", "pai");
+        assert!(s.shows("Paint") && !s.shows("Calculator"), "typing narrows the list");
+        s.click("Paint");
+        assert_eq!(s.saved().gestures[0].action, Action::OpenApp { name: "Paint".into(), path: "C:\\Apps\\Paint.exe".into() });
+        assert!(!s.shows("Browse…"), "choosing closes the list");
+        assert!(s.shows("This app isn't installed here any more."));
+
+        s.click("Add an app…");
+        s.click("Notepad");
+        let places = s.saved().gestures[0].places.clone();
+        assert!(places.len() == 1 && places[0].place == Place::App { exe: "Notepad.exe".into(), name: "Notepad".into() });
+        s.click("Remove");
+        assert!(s.saved().gestures[0].places.is_empty());
+    }
+
+    #[test]
+    fn keys_can_be_recorded() {
+        let mut s = stage();
+        let held = |keys: &[u16]| rehearsal::on().unwrap().hold(keys);
+        s.pick("Open an app", "Press keys");
+        // Pressing the button with Enter mustn't record the Enter.
+        held(&[0x0D]);
+        s.click("Record keys…");
+        assert!(s.shows("Press the keys…"), "the key that pressed the button isn't the answer");
+        held(&[]);
+        s.settle();
+        held(&[0xA4, 0xE8]);
+        s.settle();
+        assert!(s.shows("Press the keys…"), "neither is the one Squiggle presses to keep menus closed");
+        held(&[0xA2, 0xA0]);
+        s.settle();
+        assert!(s.shows("Press the keys…"), "modifiers alone aren't enough");
+        held(&[0xA2, 0xA0, 0x4B]);
+        s.settle();
+        held(&[]);
+        assert_eq!(s.saved().gestures[0].action, Action::Keystroke(KeyCombo { key: 0x4B, ctrl: true, shift: true, ..Default::default() }));
+        assert!(s.shows("Ctrl+Shift+K"));
+        s.click("Ctrl+Shift+K");
+        held(&[0x1B]);
+        s.settle();
+        held(&[]);
+        s.settle();
+        assert!(s.shows("Ctrl+Shift+K") && s.window.state().capturing.is_none(), "Esc keeps what was there");
+    }
+
+    #[test]
+    fn a_name_for_one_place_goes_when_its_action_changes() {
+        let mut s = stage();
+        s.click("<, Previous song · Back");
+        assert!(s.shows("In web browsers"));
+        s.pick("Press keys", "Mute");
+        let place = s.saved().gestures[2].places[0].clone();
+        assert!(place.action == Action::Mute && place.title.is_none(), "{place:?}");
+    }
+
+    #[test]
+    fn deleting_asks_first() {
+        let mut s = stage();
+        s.click("Delete gesture…");
+        assert!(s.shows("Delete “S”?"));
+        s.click("Cancel");
+        assert_eq!(s.saved().gestures.len(), 6);
+        s.click("Delete gesture…");
+        s.click("Delete");
+        assert!(s.saved().gestures.iter().all(|g| g.name != "S"));
+        assert_eq!(s.shown().name, ">");
+    }
+
+    #[test]
+    fn options_are_saved() {
+        let mut s = stage();
+        s.click("Turned on");
+        assert!(!s.saved().gestures[0].enabled && s.shows("S, Off"));
+        s.click("Volume edge, Slide to change volume");
+        s.click("Only while holding the key");
+        s.click("Change the volume from the edge");
+        let edge = s.saved().edge;
+        assert!(!edge.enabled && !edge.needs_hotkey && edge.width == 12.0 && edge.sensitivity == 1.0);
+        s.click("Video dial, Circle to skip in videos");
+        s.click("Move through videos by circling");
+        assert!(!s.saved().dial_enabled);
+        s.click("Options, Key, mini touchpad, sign-in");
+        s.click("Mini touchpad");
+        s.pick("Alt", "Ctrl");
+        s.click("Pause gestures");
+        s.click("Start when you sign in");
+        let saved = s.saved();
+        assert!(!saved.shows_mini_pad && saved.hotkey == Hotkey::Ctrl && saved.paused);
+        let log = std::fs::read_to_string(std::env::var("SQUIGGLE_REHEARSAL").unwrap()).unwrap();
+        assert!(log.contains("start at sign-in"), "start-up is only changed for real outside tests");
+    }
+
+    #[test]
+    fn changes_from_squiggle_show_up_and_survive() {
+        let mut s = stage();
+        let learned = Gesture::new("Learned", vec![shapes::n()], Action::Mute);
+        system::change(|c| c.gestures.push(learned.clone())).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        s.settle();
+        assert!(s.shows("Learned, Mute"));
+        // Now one arrives while a change here is still waiting to be saved.
+        s.click("Turned on");
+        let second = Gesture::new("Second", vec![shapes::y()], Action::Mute);
+        system::change(|c| c.gestures.push(second.clone())).unwrap();
+        let saved = s.saved();
+        assert!(!saved.gestures[0].enabled && saved.gesture(learned.id).is_some() && saved.gesture(second.id).is_some());
+    }
+
+    #[test]
+    fn a_busy_file_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut s = stage();
+        let hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(system::settings_file()).unwrap();
+        s.click("Turned on");
+        std::thread::sleep(Duration::from_millis(300));
+        s.settle();
+        assert!(s.shows("Another program is using the settings file"));
+        drop(hold);
+        assert!(!s.saved().gestures[0].enabled, "saved once the file is free");
+        assert!(!s.shows("Another program"));
+    }
+
+    #[test]
+    fn scribble_has_no_examples_to_add() {
+        let mut s = stage();
+        s.click("Scribble, Close tab in web browsers");
+        assert!(s.shows("Any quick back-and-forth works") && !s.shows("Add an example"));
+    }
+}

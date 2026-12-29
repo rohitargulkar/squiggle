@@ -358,7 +358,7 @@ impl App {
         use std::sync::atomic::Ordering::SeqCst;
         match (message, rehearsal::on()) {
             (rehearsal::HOLD, Some(r)) => {
-                r.held.store(w as isize, SeqCst);
+                r.hold(if w == 0 { vec![] } else { vec![w as u16] }.as_slice());
                 r.clicked.store(l, SeqCst);
                 if w != 0 {
                     self.start_watching();

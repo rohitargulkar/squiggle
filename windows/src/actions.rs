@@ -220,7 +220,7 @@ fn launch(target: &str) -> bool {
 
 /// A key code that no keyboard or program uses. Pressing it while Alt or the Windows key is
 /// down stops Windows from opening a menu when that key is let go.
-const UNUSED_KEY: u16 = 0xE8;
+pub const UNUSED_KEY: u16 = 0xE8;
 
 fn key(code: u16, up: bool) -> INPUT {
     // Arrows, Home, the right-hand modifiers and so on share scan codes with the number pad.
@@ -259,7 +259,7 @@ fn send(inputs: &[INPUT]) -> bool {
 
 pub fn is_down(code: u16) -> bool {
     match rehearsal::on() {
-        Some(r) => r.held.load(SeqCst) == code as isize,
+        Some(r) => r.is_held(code),
         None => unsafe { GetAsyncKeyState(code as i32) < 0 },
     }
 }

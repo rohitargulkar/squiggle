@@ -126,6 +126,10 @@ pub fn starts_at_sign_in() -> bool {
 }
 
 pub fn set_starts_at_sign_in(on: bool) -> bool {
+    if let Some(r) = crate::rehearsal::on() {
+        r.note(format!("start at sign-in {on}"));
+        return true;
+    }
     unsafe {
         if !on {
             return RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Squiggle")).is_ok();
@@ -166,6 +170,15 @@ pub fn note_numbers() -> [u32; 3] {
 /// Tells the running Squiggle something. False if there isn't one.
 pub fn tell(note: Note) -> bool {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
+    if let Some(r) = crate::rehearsal::on() {
+        r.note(match note {
+            Note::Reload => "tell reload",
+            Note::Recording(0) => "tell recording off",
+            Note::Recording(_) => "tell recording on",
+            Note::OpenSettings => "tell open",
+        });
+        return true;
+    }
     let [reload, recording, open] = note_numbers();
     let (message, value) = match note {
         Note::Reload => (reload, 0),
