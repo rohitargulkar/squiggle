@@ -1,5 +1,5 @@
 //! Follows the touchpad and the hotkey, and turns them into drawings and slides.
-use crate::actions::{MODIFIERS, is_down};
+use crate::actions::{MODIFIERS, is_down, was_clicked};
 use crate::core::*;
 use crate::touchpad::{DeviceId, RawInput, Touchpads};
 use std::collections::HashMap;
@@ -30,8 +30,7 @@ impl Keys {
             self.pressed_at = None;
             return HotkeyState::Up;
         }
-        // Left, right and middle button. Asking also says whether one was clicked since last time.
-        let clicked = [1, 2, 4].map(|b| unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(b) } != 0).contains(&true);
+        let clicked = was_clicked();
         let Some(pressed_at) = self.pressed_at else {
             self.pressed_at = Some(Instant::now());
             return HotkeyState::Armed;

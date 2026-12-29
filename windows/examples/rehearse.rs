@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, w};
 
-const REHEARSE: u32 = WM_APP + 50;
+const REHEARSE: u32 = squiggle::rehearsal::FINGER;
 
 fn wait(ms: u64) {
     sleep(Duration::from_millis(ms));

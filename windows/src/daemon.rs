@@ -3,6 +3,7 @@ use crate::actions::{self, Outcome, Volume, glyph};
 use crate::core::*;
 use crate::listener::Listener;
 use crate::overlay::{Message, Overlay, Tone};
+use crate::rehearsal;
 use crate::system::{self, Note, Saved};
 use crate::touchpad::DeviceId;
 use std::cell::RefCell;
@@ -23,9 +24,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_DONE: u32 = WM_APP + 2;
 /// Runs while the hotkey is down or something is on screen.
 const WATCH: usize = 1;
-/// A made-up finger position, for rehearsals. Position in hundredths of a millimetre, and whether it touches.
-#[cfg(debug_assertions)]
-pub const REHEARSE: u32 = WM_APP + 50;
+
 const PAUSE: usize = 1;
 const SETTINGS: usize = 2;
 const QUIT: usize = 3;
@@ -57,6 +56,8 @@ struct App {
     /// The window in front, and the one before it.
     front: (HWND, HWND),
     recording: Option<HWND>,
+    /// When the last recording ended.
+    recorded_at: Option<Instant>,
     watching: bool,
     notes: [u32; 3],
     taskbar_created: u32,
@@ -127,8 +128,9 @@ unsafe fn start() -> windows::core::Result<()> {
             menus_kept_closed: false,
             peek: None,
             dial: (0.0, 0),
-            front: (GetForegroundWindow(), HWND::default()),
+            front: (actions::front_window(), HWND::default()),
             recording: None,
+            recorded_at: None,
             watching: false,
             notes: system::note_numbers(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
@@ -154,13 +156,7 @@ unsafe extern "system" fn DefWindowProcW_(window: HWND, message: u32, w: WPARAM,
 }
 
 unsafe extern "system" fn front_changed(_: HWINEVENTHOOK, _: u32, window: HWND, _: i32, _: i32, _: u32, _: u32) {
-    if actions::is_app_window(window) {
-        with_app(|app| {
-            if app.front.0 != window {
-                app.front = (window, app.front.0);
-            }
-        });
-    }
+    with_app(|app| app.came_to_front(window));
 }
 
 unsafe extern "system" fn receive(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -169,10 +165,10 @@ unsafe extern "system" fn receive(window: HWND, message: u32, w: WPARAM, l: LPAR
             with_app(|app| app.input(l));
         }
         WM_INPUT_DEVICE_CHANGE => {
-            with_app(|app| app.listener.reset());
+            with_app(App::start_over);
         }
         WM_POWERBROADCAST => {
-            with_app(|app| app.listener.reset());
+            with_app(App::start_over);
             return LRESULT(1);
         }
         WM_TIMER if w.0 == WATCH => {
@@ -188,8 +184,8 @@ unsafe extern "system" fn receive(window: HWND, message: u32, w: WPARAM, l: LPAR
             _ => {}
         },
         #[cfg(debug_assertions)]
-        REHEARSE => {
-            with_app(|app| app.rehearse(w.0, l.0));
+        rehearsal::FINGER..=rehearsal::FRONT => {
+            with_app(|app| app.rehearse(message, w.0, l.0));
         }
         WM_CLOSE | WM_ENDSESSION => unsafe {
             with_app(|app| app.remove_icon());
@@ -201,7 +197,7 @@ unsafe extern "system" fn receive(window: HWND, message: u32, w: WPARAM, l: LPAR
                 if message == reload {
                     with_app(App::reload);
                 } else if message == recording {
-                    with_app(|app| app.recording = (l.0 != 0).then_some(HWND(l.0 as _)));
+                    with_app(|app| app.set_recording((l.0 != 0).then_some(HWND(l.0 as _))));
                 } else if message == open {
                     open_settings();
                 } else if message == taskbar {
@@ -305,22 +301,50 @@ impl App {
         }
     }
 
+    fn set_recording(&mut self, window: Option<HWND>) {
+        if window.is_none() && self.recording.is_some() {
+            self.recorded_at = Some(Instant::now());
+        }
+        self.recording = window;
+    }
+
     fn is_recording(&mut self) -> bool {
         // The Settings window may have gone without saying so.
         self.recording = self.recording.filter(|w| unsafe { IsWindow(Some(*w)) }.as_bool());
-        self.recording.is_some()
+        // Settings sees the same drawing, and can say it's done before the end of it arrives here.
+        self.recording.is_some() || self.recorded_at.is_some_and(|at| at.elapsed().as_millis() < 300)
     }
 
     // ---- Watching
+
+    fn came_to_front(&mut self, window: HWND) {
+        if actions::is_app_window(window) && self.front.0 != window {
+            self.front = (window, self.front.0);
+        }
+    }
+
+    /// Touchpads came or went, or the PC slept. Whatever the finger was doing is over.
+    fn start_over(&mut self) {
+        self.listener.reset();
+        self.volume.end();
+        self.end_peek();
+        self.overlay.clear();
+        self.end_drawing();
+    }
+
+    /// Settles what fingers can do at the moment.
+    fn prepare(&mut self) {
+        let recording = self.is_recording();
+        // While recording, a vertical stroke by the edge or a spiral is part of the drawing.
+        self.listener.edge.enabled = self.configuration.edge.enabled && !recording;
+        self.listener.dial = self.configuration.dial_enabled && !recording && is_browser(&self.front_program());
+    }
 
     fn input(&mut self, message: LPARAM) {
         if self.configuration.paused {
             return;
         }
-        let recording = self.is_recording();
-        // While recording, a vertical stroke by the edge or a spiral is part of the drawing.
-        self.listener.edge.enabled = self.configuration.edge.enabled && !recording;
-        self.listener.dial = self.configuration.dial_enabled && !recording && is_browser(&self.front_program());
+        self.prepare();
         for (device, event) in self.listener.input(message) {
             self.handle(event, device);
         }
@@ -330,13 +354,29 @@ impl App {
     }
 
     #[cfg(debug_assertions)]
-    fn rehearse(&mut self, position: usize, touching: isize) {
-        let at = p((position & 0xFFFF) as f64 / 100.0, (position >> 16) as f64 / 100.0);
-        let touches = if touching != 0 { vec![Touch { id: 1, position: at }] } else { vec![] };
-        self.listener.edge.enabled = self.configuration.edge.enabled;
-        self.listener.dial = self.configuration.dial_enabled && is_browser(&self.front_program());
-        if let Some((device, event)) = self.listener.frame(-1, p(131.0, 82.0), touches) {
-            self.handle(event, device);
+    fn rehearse(&mut self, message: u32, w: usize, l: isize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        match (message, rehearsal::on()) {
+            (rehearsal::HOLD, Some(r)) => {
+                r.held.store(w as isize, SeqCst);
+                r.clicked.store(l, SeqCst);
+                if w != 0 {
+                    self.start_watching();
+                }
+            }
+            (rehearsal::FRONT, Some(r)) => {
+                r.front.store(w as isize, SeqCst);
+                r.pointer.store(l, SeqCst);
+                self.came_to_front(HWND(w as _));
+            }
+            _ if self.configuration.paused => {}
+            _ => {
+                let at = p((w & 0xFFFF) as f64 / 100.0, (w >> 16) as f64 / 100.0);
+                self.prepare();
+                if let Some((device, event)) = self.listener.frame(-1, p(131.0, 82.0), if l != 0 { vec![Touch { id: 1, position: at }] } else { vec![] }) {
+                    self.handle(event, device);
+                }
+            }
         }
     }
 
@@ -397,8 +437,7 @@ impl App {
     }
 
     fn front_program(&self) -> String {
-        let window = unsafe { GetForegroundWindow() };
-        actions::program_of(window).map_or(String::new(), |p| actions::file_name(&p))
+        actions::program_of(actions::front_window()).map_or(String::new(), |p| actions::file_name(&p))
     }
 
     // ---- Reacting
@@ -441,7 +480,10 @@ impl App {
             Event::EdgeBegan => {
                 self.overlay.clear();
                 self.start_watching();
-                self.show_pad();
+                // Without the hotkey the pad would vanish again at once. The volume is shown at the bottom centre then.
+                if self.listener.hotkey_state() != HotkeyState::Up {
+                    self.show_pad();
+                }
                 self.return_pointer();
             }
             Event::EdgeMoved(distance) => {
@@ -459,18 +501,13 @@ impl App {
 
     fn remember_pointer(&mut self) {
         if self.pointer_home.is_none() {
-            let mut pointer = POINT::default();
-            if unsafe { GetCursorPos(&mut pointer) }.is_ok() {
-                self.pointer_home = Some(pointer);
-            }
+            self.pointer_home = actions::pointer();
         }
     }
 
     fn return_pointer(&self) {
         if let Some(home) = self.pointer_home {
-            unsafe {
-                let _ = SetCursorPos(home.x, home.y);
-            }
+            actions::move_pointer(home);
         }
     }
 
@@ -615,7 +652,7 @@ impl App {
     }
 
     fn perform(&mut self, action: Action, title: Option<String>, stroke: Stroke) {
-        let (front, previous) = (unsafe { GetForegroundWindow() }, self.front.1);
+        let (front, previous) = (actions::front_window(), self.front.1);
         if let Action::OpenApp { path, .. } = &action {
             // Drawing the shape for the app that is already in front goes back to the one before.
             let same = actions::program_of(front).is_some_and(|p| actions::file_name(&p).eq_ignore_ascii_case(&actions::file_name(path)));
@@ -647,7 +684,7 @@ impl App {
         if actions::file_name(&path).eq_ignore_ascii_case(&program) {
             return false;
         }
-        let origin = unsafe { GetForegroundWindow() }.0 as isize;
+        let origin = actions::front_window().0 as isize;
         self.return_pointer();
         self.overlay.tell(Message::new(format!("Peeking at {name}. Lift to go back."), glyph::EYE, Tone::Understood), Some(stroke));
         let opening = self.work(move || {
@@ -695,7 +732,7 @@ impl App {
         if progress == Progress::Nothing {
             return;
         }
-        let window = unsafe { GetForegroundWindow() };
+        let window = actions::front_window();
         let Some(program) = actions::program_of(window).filter(|p| !actions::file_name(p).eq_ignore_ascii_case("squiggle.exe")) else { return };
         self.return_pointer();
         let near = closest.filter(|c| c.score >= 0.75).and_then(|c| self.configuration.gesture(c.id)).map(Gesture::short_name);

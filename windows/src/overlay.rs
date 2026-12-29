@@ -246,8 +246,7 @@ impl Painter {
         unsafe {
             let surface = D2D1_ROUNDED_RECT { rect: area, radiusX: 7.0, radiusY: 7.0 };
             self.target.FillRoundedRectangle(&surface, &self.target.CreateSolidColorBrush(&colours.pad, None)?);
-            let clip = self.factory.CreateRoundedRectangleGeometry(&surface)?;
-            let _ = clip;
+
             self.target.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             if let Some(strip) = scene.strip {
                 let wide = (PAD_WIDTH * strip as f32).max(3.0);
@@ -390,6 +389,9 @@ impl Overlay {
         }
         self.scene = Scene { message: Message::waiting(), stroke: vec![], rest: vec![], pad_size, strip, dark: crate::system::is_dark() };
         self.showing = Showing::Pad;
+        if let Some(r) = crate::rehearsal::on() {
+            r.note("pad shown");
+        }
         self.read_until = Instant::now();
         self.place = Self::screen();
         self.paint();
@@ -419,6 +421,9 @@ impl Overlay {
 
     /// Says what happened, long enough to be read: in the mini touchpad if it is showing, and at the bottom of the screen if not.
     pub fn tell(&mut self, message: Message, stroke: Option<&Stroke>) {
+        if let Some(r) = crate::rehearsal::on() {
+            r.note(format!("says {}{}", message.text, message.level.map_or(String::new(), |l| format!(" {:.0}%", l * 100.0))));
+        }
         let time = (message.text.chars().count() as u64 * 55).max(1100);
         self.read_until = Instant::now() + Duration::from_millis(time);
         if let Some(stroke) = stroke {
@@ -427,6 +432,9 @@ impl Overlay {
         self.scene.rest.clear();
         if self.showing == Showing::Nothing {
             self.showing = Showing::Note;
+            if let Some(r) = crate::rehearsal::on() {
+                r.note("note shown");
+            }
             self.scene.dark = crate::system::is_dark();
             self.place = Self::screen();
         }
@@ -484,6 +492,7 @@ impl Overlay {
             // The graphics driver was reset. The next picture starts afresh.
             if let Ok(painter) = Painter::new() {
                 self.painter = painter;
+                self.stale = true;
             }
             return;
         }

@@ -1,6 +1,8 @@
 //! Carries out what a gesture is set to do.
 use crate::core::{Action, KeyCombo, is_browser, web_address};
+use crate::rehearsal;
 use std::path::Path;
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Media;
 use windows::Win32::Foundation::*;
@@ -145,8 +147,21 @@ pub fn window_of(path: &str) -> Option<HWND> {
     search.exact.or(search.similar)
 }
 
+/// The window in front.
+pub fn front_window() -> HWND {
+    match rehearsal::on() {
+        Some(r) => HWND(r.front.load(SeqCst) as _),
+        None => unsafe { GetForegroundWindow() },
+    }
+}
+
 /// Brings a window to the front.
 pub fn activate(window: HWND) -> bool {
+    if let Some(r) = rehearsal::on() {
+        r.front.store(window.0 as isize, SeqCst);
+        r.note(format!("front {}", title_of(window)));
+        return true;
+    }
     unsafe {
         if IsIconic(window).as_bool() {
             let _ = ShowWindow(window, SW_RESTORE);
@@ -191,6 +206,10 @@ fn open_url(url: &str) -> Outcome {
 }
 
 fn launch(target: &str) -> bool {
+    if let Some(r) = rehearsal::on() {
+        r.note(format!("open {target}"));
+        return true;
+    }
     unsafe {
         send(&tap(UNUSED_KEY));
         ShellExecuteW(None, w!("open"), &HSTRING::from(target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize > 32
@@ -222,11 +241,54 @@ fn tap(code: u16) -> [INPUT; 2] {
 }
 
 fn send(inputs: &[INPUT]) -> bool {
+    if let Some(r) = rehearsal::on() {
+        for ki in inputs.iter().map(|i| unsafe { i.Anonymous.ki }) {
+            let up = ki.dwFlags.contains(KEYEVENTF_KEYUP);
+            if ki.dwFlags.contains(KEYEVENTF_UNICODE) {
+                if !up {
+                    r.note(format!("type {}", char::from_u32(ki.wScan as u32).unwrap_or('?')));
+                }
+            } else {
+                r.note(format!("{} {:02X}", if up { "up" } else { "down" }, ki.wVk.0));
+            }
+        }
+        return true;
+    }
     unsafe { SendInput(inputs, size_of::<INPUT>() as i32) == inputs.len() as u32 }
 }
 
 pub fn is_down(code: u16) -> bool {
-    unsafe { GetAsyncKeyState(code as i32) < 0 }
+    match rehearsal::on() {
+        Some(r) => r.held.load(SeqCst) == code as isize,
+        None => unsafe { GetAsyncKeyState(code as i32) < 0 },
+    }
+}
+
+/// Whether a mouse button is down, or was clicked since this was last asked.
+pub fn was_clicked() -> bool {
+    match rehearsal::on() {
+        Some(r) => r.clicked.swap(0, SeqCst) != 0,
+        // Left, right and middle. All three have to be asked, or an old click would turn up later.
+        None => [1, 2, 4].map(|button| unsafe { GetAsyncKeyState(button) } != 0).contains(&true),
+    }
+}
+
+pub fn pointer() -> Option<POINT> {
+    if let Some(r) = rehearsal::on() {
+        let at = r.pointer.load(SeqCst) as i32;
+        return Some(POINT { x: at, y: at });
+    }
+    let mut pointer = POINT::default();
+    unsafe { GetCursorPos(&mut pointer) }.is_ok().then_some(pointer)
+}
+
+pub fn move_pointer(to: POINT) {
+    match rehearsal::on() {
+        Some(r) => r.note(format!("pointer {}", to.x)),
+        None => unsafe {
+            let _ = SetCursorPos(to.x, to.y);
+        },
+    }
 }
 
 /// Left and right Shift, Ctrl and Alt, then the Windows keys.
@@ -291,6 +353,10 @@ fn type_text(text: &str) -> Outcome {
 
 /// Works with whichever player Windows shows in its own media controls.
 fn media(title: &str, glyph: char, command: impl Fn(&windows::Media::Control::GlobalSystemMediaTransportControlsSession) -> windows::core::Result<bool>) -> Outcome {
+    if let Some(r) = rehearsal::on() {
+        r.note(format!("media {title}"));
+        return Outcome::done(title, glyph);
+    }
     let session = Media::RequestAsync().and_then(|r| r.join()).and_then(|m| m.GetCurrentSession());
     match session.map(|s| command(&s)) {
         Err(_) => Outcome::failure("Nothing is playing"),
@@ -321,6 +387,9 @@ fn volume_outcome(level: f64, muted: bool) -> Outcome {
 impl Volume {
     /// Adds a fraction (-1...1) to the volume. Turning it up also unmutes.
     pub fn change(&mut self, delta: f64) -> Outcome {
+        if let Some(r) = rehearsal::on() {
+            return volume_outcome(r.change_volume(delta), false);
+        }
         unsafe {
             if self.slide.is_none() {
                 self.slide = endpoint().and_then(|e| e.GetMasterVolumeLevelScalar().map(|v| (e, v as f64))).ok();
@@ -342,6 +411,10 @@ impl Volume {
 }
 
 fn toggle_mute() -> Outcome {
+    if let Some(r) = rehearsal::on() {
+        r.note("mute");
+        return volume_outcome(0.0, true);
+    }
     unsafe {
         let result = endpoint().and_then(|e| {
             let muted = !e.GetMute()?.as_bool();
