@@ -156,6 +156,10 @@ impl Touchpads {
 
     /// Sizes of the touchpads that are connected now.
     pub fn sizes() -> Vec<Point> {
+        Self::connected().iter().map(|(_, pad)| p(pad.x.length, pad.y.length)).collect()
+    }
+
+    fn connected() -> Vec<(HANDLE, Pad)> {
         unsafe {
             let entry = size_of::<RAWINPUTDEVICELIST>() as u32;
             let mut count = 0;
@@ -163,7 +167,7 @@ impl Touchpads {
             let mut list = vec![RAWINPUTDEVICELIST::default(); count as usize];
             let found = GetRawInputDeviceList(Some(list.as_mut_ptr()), &mut count, entry);
             list.truncate(if found == u32::MAX { 0 } else { found as usize });
-            list.iter().filter(|d| d.dwType == RIM_TYPEHID).filter_map(|d| Pad::open(d.hDevice)).map(|pad| p(pad.x.length, pad.y.length)).collect()
+            list.iter().filter(|d| d.dwType == RIM_TYPEHID).filter_map(|d| Some((d.hDevice, Pad::open(d.hDevice)?))).collect()
         }
     }
 
@@ -215,5 +219,147 @@ impl RawInput {
         let start = unsafe { raw.data.hid.bRawData.as_ptr() } as usize - self.0.as_ptr() as usize;
         let bytes = unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast::<u8>(), self.0.len() * 8) };
         if size == 0 { None } else { Some((device, bytes.get_mut(start..start + size * count)?, size)) }
+    }
+}
+
+/// These build reports in the connected touchpad's own format, as if fingers were on it, and read them back.
+/// Without a touchpad there is nothing to check.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::*;
+
+    /// Contact ID, millimetres from the left and from the bottom, whether it touches, and whether it's a finger rather than a palm.
+    type Contact = (u32, f64, f64, bool, bool);
+
+    fn touchpads() -> Vec<(HANDLE, Pad)> {
+        let found = Touchpads::connected();
+        if found.is_empty() {
+            println!("skipped: no touchpad here");
+        }
+        found
+    }
+
+    /// One frame, spread over as many reports as this touchpad needs for it.
+    fn reports(pad: &Pad, contacts: &[Contact]) -> Vec<Vec<u8>> {
+        unsafe {
+            let mut caps = HIDP_CAPS::default();
+            HidP_GetCaps(pad.data(), &mut caps).ok().unwrap();
+            let mut count = caps.NumberInputValueCaps;
+            let mut values = vec![HIDP_VALUE_CAPS::default(); count as usize];
+            HidP_GetValueCaps(HidP_Input, values.as_mut_ptr(), &mut count, pad.data()).ok().unwrap();
+            let id = values.iter().find(|v| v.LinkCollection == pad.fingers[0]).unwrap().ReportID;
+            contacts.chunks(pad.fingers.len()).enumerate().map(|(i, part)| {
+                let mut report = vec![0u8; caps.InputReportByteLength as usize];
+                HidP_InitializeReportForID(HidP_Input, id, pad.data(), &mut report).ok().unwrap();
+                let mut set = |page, link, usage, value| HidP_SetUsageValue(HidP_Input, page, Some(link), usage, value, pad.data(), &mut report).ok().unwrap();
+                set(DIGITIZER, 0, CONTACT_COUNT, if i == 0 { contacts.len() as u32 } else { 0 });
+                let raw = |axis: &Axis, mm: f64| (axis.min + mm / axis.length * (axis.max - axis.min)).round() as u32;
+                for (link, c) in pad.fingers.iter().zip(part) {
+                    set(DIGITIZER, *link, CONTACT_ID, c.0);
+                    set(DESKTOP, *link, X, raw(&pad.x, c.1));
+                    set(DESKTOP, *link, Y, raw(&pad.y, pad.y.length - c.2));
+                }
+                for (link, c) in pad.fingers.iter().zip(part) {
+                    let mut usages: Vec<u16> = [(c.3, TIP), (c.4, CONFIDENCE)].iter().filter(|u| u.0).map(|u| u.1).collect();
+                    let mut length = usages.len() as u32;
+                    if length > 0 {
+                        HidP_SetUsages(HidP_Input, DIGITIZER, Some(*link), usages.as_mut_ptr(), &mut length, pad.data(), &report).ok().unwrap();
+                    }
+                }
+                report
+            }).collect()
+        }
+    }
+
+    /// Everything read from one frame. Only the last report of a frame may give an answer.
+    fn read(pad: &mut Pad, contacts: &[Contact]) -> Vec<Touch> {
+        let mut answers: Vec<Option<Vec<Touch>>> = reports(pad, contacts).iter_mut().map(|r| pad.read(r)).collect();
+        let last = answers.pop().unwrap();
+        assert!(answers.iter().all(Option::is_none), "a frame was read before it was complete");
+        last.expect("a complete frame")
+    }
+
+    #[test]
+    fn positions_come_out_where_the_finger_is() {
+        for (_, mut pad) in touchpads() {
+            let (w, h) = (pad.x.length, pad.y.length);
+            println!("{w} x {h} mm, {} fingers to a report", pad.fingers.len());
+            for (x, y) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h), (w / 2.0, h / 2.0), (w - 1.5, 10.0), (33.3, 61.7)] {
+                let touches = read(&mut pad, &[(3, x, y, true, true)]);
+                assert_eq!(touches.len(), 1);
+                assert_eq!(touches[0].id, 3);
+                assert!(touches[0].position.distance(p(x, y)) < 0.2, "{x},{y} came out as {:?}", touches[0].position);
+            }
+        }
+    }
+
+    #[test]
+    fn palms_and_lifted_fingers_dont_count() {
+        for (_, mut pad) in touchpads() {
+            assert!(read(&mut pad, &[(1, 40.0, 40.0, false, true)]).is_empty(), "a lifted finger");
+            assert!(read(&mut pad, &[(1, 40.0, 40.0, true, false)]).is_empty(), "a palm");
+            let both = read(&mut pad, &[(1, 20.0, 20.0, true, false), (2, 60.0, 30.0, true, true)]);
+            assert_eq!(both.iter().map(|t| t.id).collect::<Vec<_>>(), [2], "a finger beside a palm");
+        }
+    }
+
+    #[test]
+    fn several_fingers_are_kept_apart() {
+        for (_, mut pad) in touchpads() {
+            for count in 1..=5 {
+                let contacts: Vec<Contact> = (0..count).map(|i| (i, 10.0 + 20.0 * i as f64, 12.0 + 9.0 * i as f64, true, true)).collect();
+                let touches = read(&mut pad, &contacts);
+                assert_eq!(touches.len(), count as usize);
+                for (touch, contact) in touches.iter().zip(&contacts) {
+                    assert!(touch.id == contact.0 && touch.position.distance(p(contact.1, contact.2)) < 0.2);
+                }
+                assert!(read(&mut pad, &[(0, 10.0, 12.0, false, true)]).is_empty(), "and all gone after lifting");
+            }
+        }
+    }
+
+    /// The message Windows sends for reports from this device.
+    fn message(device: HANDLE, reports: &[Vec<u8>]) -> RawInput {
+        let size = reports[0].len();
+        let mut data = vec![0u64; (size_of::<RAWINPUT>() + size * reports.len()).div_ceil(8)];
+        unsafe {
+            let raw = &mut *data.as_mut_ptr().cast::<RAWINPUT>();
+            raw.header.dwType = RIM_TYPEHID.0;
+            raw.header.hDevice = device;
+            raw.data.hid.dwSizeHid = size as u32;
+            raw.data.hid.dwCount = reports.len() as u32;
+            let start = raw.data.hid.bRawData.as_mut_ptr();
+            for (i, report) in reports.iter().enumerate() {
+                std::ptr::copy_nonoverlapping(report.as_ptr(), start.add(i * size), size);
+            }
+        }
+        RawInput(data)
+    }
+
+    #[test]
+    fn a_drawing_on_this_touchpad_is_recognised() {
+        for (device, pad) in touchpads() {
+            for (name, shape) in [("S", shapes::s()), ("C", shapes::c()), ("Y", shapes::y()), ("N", shapes::n())] {
+                let gestures: Vec<Gesture> = [("S", shapes::s()), ("C", shapes::c()), ("Y", shapes::y()), ("N", shapes::n())].into_iter().map(|(n, s)| Gesture::new(n, shapes::variants(s), Action::Mute)).collect();
+                let settings = Configuration { gestures, edge: EdgeSettings::default(), dial_enabled: true, shows_mini_pad: true, hotkey: Hotkey::Alt, paused: false };
+                let (mut pads, mut engine) = (Touchpads::default(), TouchEngine::new(p(pad.x.length, pad.y.length), settings.edge));
+                let (mut time, mut drawn) = (0.0, None);
+                let mut frames: Vec<Vec<Vec<u8>>> = shape.resampled(80).iter().map(|q| reports(&pad, &[(1, q.x + 40.0, q.y + 20.0, true, true)])).collect();
+                frames.push(reports(&pad, &[(1, 60.0, 30.0, false, true)]));
+                // Two reports to a message, as Windows sends them when a program is busy.
+                for pair in frames.chunks(2) {
+                    for frame in pads.read(&mut message(device, &pair.concat())) {
+                        time += 0.008;
+                        assert!((frame.size.x, frame.size.y) == (pad.x.length, pad.y.length));
+                        if let Some(Event::StrokeFinished(stroke)) = engine.process(&frame.touches, HotkeyState::Armed, false, time) {
+                            drawn = Some(stroke);
+                        }
+                    }
+                }
+                let found = settings.recognizer(None).recognize(&drawn.expect("the drawing ends when the finger lifts")).and_then(|m| settings.gesture(m.id).map(|g| g.name.clone()));
+                assert_eq!(found.as_deref(), Some(name));
+            }
+        }
     }
 }
